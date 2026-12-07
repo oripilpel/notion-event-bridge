@@ -1,0 +1,27 @@
+# Mock source so dry-run can be exercised without Notion or a webhook.
+# The first run baselines and prints []. After a real poll has stored a snapshot,
+# edit fixtures/records.json and run dry-run again to see the events.
+
+pollIntervalSeconds: 60
+maxDeliveryAttempts: 8
+stateDir: ./state
+
+sources:
+  - id: notion
+    kind: mock
+    fixture: fixtures/records.json
+    databases:
+      - id: 42ede16f-b762-811e-8a0a-fb0bf80690e1
+        name: Job Leads
+
+rules:
+  - id: job-leads-stage-sent
+    source: notion
+    database: 42ede16f-b762-811e-8a0a-fb0bf80690e1
+    kind: transition
+    property: Stage
+    to: Sent
+    target:
+      kind: bot
+      name: Job Finder Ranker
+      id: 02d23bad-b1d1-4762-aeec-7dc4fe548648

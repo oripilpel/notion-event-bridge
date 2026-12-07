@@ -1,0 +1,32 @@
+{
+  "name": "notion-event-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Poll Notion, match declarative rules, and deliver each change once as a webhook.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "bin": {
+    "bridge": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --disable-warning=ExperimentalWarning dist/cli.js start",
+    "once": "node --disable-warning=ExperimentalWarning dist/cli.js once",
+    "dry-run": "node --disable-warning=ExperimentalWarning dist/cli.js dry-run",
+    "status": "node --disable-warning=ExperimentalWarning dist/cli.js status",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "NODE_OPTIONS='--disable-warning=ExperimentalWarning' vitest run"
+  },
+  "dependencies": {
+    "@notionhq/client": "2.3.0",
+    "yaml": "2.8.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.3",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  }
+}

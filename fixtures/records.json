@@ -1,0 +1,19 @@
+{
+  "records": [
+    {
+      "id": "lead-1",
+      "databaseId": "42ede16f-b762-811e-8a0a-fb0bf80690e1",
+      "url": "https://www.notion.so/lead-1",
+      "title": "Example lead",
+      "lastEditedTime": "2026-04-01T00:00:00.000Z",
+      "properties": {
+        "Job": "Example lead",
+        "Stage": "New job openings",
+        "Fit": "Possible",
+        "CV URL": null,
+        "url": "https://www.notion.so/lead-1",
+        "last_edited_time": "2026-04-01T00:00:00.000Z"
+      }
+    }
+  ]
+}
