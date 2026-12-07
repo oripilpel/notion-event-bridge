@@ -13,6 +13,17 @@ function event() {
   );
 }
 
+function webhookEnv(secret = "super-secret-value") {
+  return {
+    notionToken: undefined,
+    webhookUrl: "https://hooks.example/bridge",
+    webhookSecret: secret,
+    stateDir: undefined,
+    configPath: undefined,
+    deliveryMinIntervalMs: undefined,
+  };
+}
+
 describe("outbox delivery", () => {
   it("backs off exponentially and adds jitter", () => {
     expect(backoffDelayMs(1, () => 0)).toBe(1000);
@@ -42,24 +53,24 @@ describe("outbox delivery", () => {
       const now = () => new Date("2026-01-01T00:00:00.000Z");
       const first = await processOutbox({
         store,
-        url: "https://hooks.example/bridge",
-        secret,
+        env: webhookEnv(secret),
         maxAttempts: 4,
+        deliveryMinIntervalMs: 0,
         now,
         random: () => 0,
         log,
         fetchImpl,
       });
-      expect(first).toEqual({ delivered: 1, failed: 0, dead: 0 });
+      expect(first).toEqual({ delivered: 1, failed: 0, dead: 0, throttled: 0 });
       expect(authorization).toBe(`Bearer ${secret}`);
       expect(idempotency).toBe(payload.id);
       expect(store.getOutbox(payload.id)?.status).toBe("delivered");
 
       const second = await processOutbox({
         store,
-        url: "https://hooks.example/bridge",
-        secret,
+        env: webhookEnv(secret),
         maxAttempts: 4,
+        deliveryMinIntervalMs: 0,
         now,
         random: () => 0,
         log,
@@ -89,9 +100,9 @@ describe("outbox delivery", () => {
       const run = () =>
         processOutbox({
           store,
-          url: "https://hooks.example/bridge",
-          secret,
+          env: webhookEnv(secret),
           maxAttempts: 3,
+          deliveryMinIntervalMs: 0,
           now: () => new Date(clock),
           random: () => 0,
           log,
@@ -99,7 +110,7 @@ describe("outbox delivery", () => {
         });
 
       const first = await run();
-      expect(first).toEqual({ delivered: 0, failed: 1, dead: 0 });
+      expect(first).toEqual({ delivered: 0, failed: 1, dead: 0, throttled: 0 });
       const waiting = store.getOutbox(payload.id);
       expect(waiting?.attempts).toBe(1);
       expect(waiting?.status).toBe("pending");
@@ -141,9 +152,9 @@ describe("outbox delivery", () => {
       const run = () =>
         processOutbox({
           store,
-          url: "https://hooks.example/bridge",
-          secret: "secret",
+          env: webhookEnv("secret"),
           maxAttempts: 5,
+          deliveryMinIntervalMs: 0,
           now: () => new Date(clock),
           random: () => 0,
           log,
@@ -155,6 +166,54 @@ describe("outbox delivery", () => {
       expect(second.delivered).toBe(1);
       await run();
       expect(calls).toBe(2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("throttles to one delivery per interval", async () => {
+    const { store, cleanup } = tempStore();
+    const a = event();
+    const b = buildEvent(
+      rule({ id: "other", kind: "transition", property: "Status", to: "Blocked" }),
+      record({ id: "rec-2", properties: { Status: "Blocked" } }),
+      { property: "Status", from: "Ready", to: "Blocked" },
+    );
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return new Response("ok", { status: 200 });
+    };
+    try {
+      store.enqueue(a, "2026-01-01T00:00:00.000Z");
+      store.enqueue(b, "2026-01-01T00:00:00.001Z");
+      const log = createLogger(() => undefined);
+      const now = () => new Date("2026-01-01T00:00:00.000Z");
+      const first = await processOutbox({
+        store,
+        env: webhookEnv(),
+        maxAttempts: 3,
+        deliveryMinIntervalMs: 20_000,
+        now,
+        random: () => 0,
+        log,
+        fetchImpl,
+      });
+      expect(first.delivered).toBe(1);
+      expect(first.throttled).toBe(0);
+      expect(calls).toBe(1);
+      const second = await processOutbox({
+        store,
+        env: webhookEnv(),
+        maxAttempts: 3,
+        deliveryMinIntervalMs: 20_000,
+        now,
+        random: () => 0,
+        log,
+        fetchImpl,
+      });
+      expect(second.throttled).toBe(1);
+      expect(calls).toBe(1);
     } finally {
       cleanup();
     }

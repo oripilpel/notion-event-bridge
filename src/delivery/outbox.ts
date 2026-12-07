@@ -1,5 +1,7 @@
+import type { BridgeEnv } from "../env.js";
+import { resolveDestination } from "./resolve.js";
 import type { Logger } from "../log.js";
-import type { Store } from "../snapshot/store.js";
+import { dedupKeyForEvent, type Store } from "../snapshot/store.js";
 import { postWebhook } from "./webhook.js";
 
 export const BACKOFF_BASE_MS = 1000;
@@ -17,17 +19,18 @@ export interface DeliveryReport {
   delivered: number;
   failed: number;
   dead: number;
+  throttled: number;
 }
 
 /**
- * Deliver due outbox rows. A row that is already delivered is never selected.
- * After `maxAttempts` failures the row is dead-lettered and left alone.
+ * Deliver due outbox rows. Resolves URL/secret per target on each attempt.
+ * When deliveryMinIntervalMs > 0, at most one successful delivery per call (global throttle).
  */
 export async function processOutbox(options: {
   store: Store;
-  url: string;
-  secret: string;
+  env: BridgeEnv;
   maxAttempts: number;
+  deliveryMinIntervalMs: number;
   now: () => Date;
   random: () => number;
   log: Logger;
@@ -35,21 +38,54 @@ export async function processOutbox(options: {
   onlyEventId?: string;
   limit?: number;
 }): Promise<DeliveryReport> {
+  const registry = options.store.targetRegistry();
   const nowIso = options.now().toISOString();
-  const due = options.store.listDue(nowIso, options.limit ?? 50);
+  const minInterval = options.deliveryMinIntervalMs;
+  if (minInterval > 0) {
+    const last = options.store.getLastDeliverySuccessAt();
+    if (last) {
+      const elapsed = options.now().getTime() - Date.parse(last);
+      if (elapsed < minInterval) {
+        return { delivered: 0, failed: 0, dead: 0, throttled: 1 };
+      }
+    }
+  }
+
+  const batchLimit = minInterval > 0 ? 1 : (options.limit ?? 50);
+  const due = options.store.listDue(nowIso, batchLimit);
   const rows = options.onlyEventId ? due.filter((row) => row.eventId === options.onlyEventId) : due;
-  const report: DeliveryReport = { delivered: 0, failed: 0, dead: 0 };
+  const report: DeliveryReport = { delivered: 0, failed: 0, dead: 0, throttled: 0 };
   for (const row of rows) {
     if (row.status !== "pending") continue;
+    const destination = resolveDestination(row.payload, options.env, registry);
+    if (!destination) {
+      options.store.markFailed(row.eventId, "no webhook destination configured", row.attempts + 1, "dead", row.nextAttemptAt);
+      options.log.error("dead-letter", { eventId: row.eventId, ruleId: row.payload.ruleId, reason: "no destination" });
+      report.dead += 1;
+      continue;
+    }
     const result = await postWebhook(row.payload, {
-      url: options.url,
-      secret: options.secret,
+      url: destination.url,
+      secret: destination.secret,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     });
     if (result.ok) {
-      options.store.markDelivered(row.eventId, options.now().toISOString());
-      options.log.info("delivered", { eventId: row.eventId, ruleId: row.payload.ruleId, status: result.status });
+      const deliveredAt = options.now().toISOString();
+      const dedupKey = row.dedupKey ?? dedupKeyForEvent(row.payload);
+      options.store.markDelivered(row.eventId, deliveredAt, {
+        deliveryUrl: destination.url,
+        dedupKey: row.payload.idempotencySuffix ? undefined : dedupKey,
+      });
+      if (minInterval > 0) options.store.setLastDeliverySuccessAt(deliveredAt);
+      options.log.info("delivered", {
+        eventId: row.eventId,
+        ruleId: row.payload.ruleId,
+        status: result.status,
+        url: destination.url,
+        targetKey: destination.targetKey,
+      });
       report.delivered += 1;
+      if (minInterval > 0) break;
       continue;
     }
     const attempts = row.attempts + 1;
@@ -69,6 +105,7 @@ export async function processOutbox(options: {
       nextAttemptAt,
     });
     report.failed += 1;
+    if (minInterval > 0) break;
   }
   return report;
 }

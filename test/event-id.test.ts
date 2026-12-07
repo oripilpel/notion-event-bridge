@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { eventId } from "../src/canonical.js";
+import { ROUTING_VERSION } from "../src/routing.js";
 import { buildEvent } from "../src/rules/engine.js";
 import { botTarget, record, rule, tempStore } from "./helpers.js";
 
@@ -40,6 +41,7 @@ describe("event ids", () => {
     expect(first.occurredAt).toBe(current.lastEditedTime);
     expect(first.record.Status).toBe("Ready");
     expect(first.target).toEqual(botTarget());
+    expect(first.routingVersion).toBe(ROUTING_VERSION);
   });
 
   it("does not enqueue the same event id twice", () => {

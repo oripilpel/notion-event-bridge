@@ -1,12 +1,16 @@
 import { randomInt } from "node:crypto";
 import { existsSync } from "node:fs";
+import { stdin as input } from "node:process";
 import path from "node:path";
 import { assertSafeStateDir } from "./canonical.js";
-import { loadConfig } from "./config.js";
+import { applyEnvOverrides, loadConfig } from "./config.js";
+import { destinationForTarget } from "./delivery/resolve.js";
 import { processOutbox } from "./delivery/outbox.js";
+import { cloneEventForReplay } from "./delivery/replay.js";
 import { defaultEnvPath, loadDotEnv, readBridgeEnv, type BridgeEnv } from "./env.js";
 import { createLogger, type Logger } from "./log.js";
 import { runCycle } from "./poll/cycle.js";
+import { ROUTING_VERSION } from "./routing.js";
 import { stateDbPath, Store } from "./snapshot/store.js";
 import { buildAdapters } from "./sources/factory.js";
 import type { AppConfig } from "./types.js";
@@ -24,9 +28,24 @@ export interface Io {
 }
 
 interface Command {
-  name: "start" | "once" | "dry-run" | "status" | "replay" | "help";
+  name:
+    | "start"
+    | "once"
+    | "dry-run"
+    | "status"
+    | "replay"
+    | "register-target"
+    | "list-targets"
+    | "remove-target"
+    | "help";
   configPath?: string;
   eventId?: string;
+  replayForce?: boolean;
+  replaySince?: string;
+  targetId?: string;
+  targetName?: string;
+  targetUrl?: string;
+  targetTest?: boolean;
 }
 
 export async function run(argv: string[], io: Partial<Io> = {}): Promise<number> {
@@ -49,7 +68,7 @@ export async function run(argv: string[], io: Partial<Io> = {}): Promise<number>
   const configPath = path.resolve(full.cwd, command.configPath ?? env.configPath ?? "rules.yaml");
   let config: AppConfig;
   try {
-    config = loadConfig(configPath);
+    config = applyEnvOverrides(loadConfig(configPath), full.env);
   } catch (err) {
     full.stderr(`${messageOf(err)}\n`);
     return 1;
@@ -69,7 +88,14 @@ export async function run(argv: string[], io: Partial<Io> = {}): Promise<number>
   try {
     if (command.name === "status") return statusCommand(config, dbPath, full);
     if (command.name === "dry-run") return await dryRunCommand(config, env, dbPath, full, log);
-    if (command.name === "replay") return await replayCommand(config, env, dbPath, command.eventId ?? "", full, log);
+    if (command.name === "list-targets") return listTargetsCommand(dbPath, full);
+    if (command.name === "register-target") {
+      return await registerTargetCommand(dbPath, command, env, full, log);
+    }
+    if (command.name === "remove-target") return removeTargetCommand(dbPath, command.targetId ?? "", full);
+    if (command.name === "replay") {
+      return await replayCommand(config, env, dbPath, command, full, log);
+    }
     if (command.name === "once") return await onceCommand(config, env, dbPath, full, log);
     return await startCommand(config, env, dbPath, full, log);
   } catch (err) {
@@ -150,7 +176,7 @@ async function replayCommand(
   config: AppConfig,
   env: BridgeEnv,
   dbPath: string,
-  eventId: string,
+  command: Command,
   io: Io,
   log: Logger,
 ): Promise<number> {
@@ -161,14 +187,43 @@ async function replayCommand(
   }
   const store = Store.open(dbPath);
   try {
+    if (command.replaySince) {
+      const since = command.replaySince;
+      const rows = store.listDeliveredSince(since);
+      const suffix = `replay-${io.now().toISOString()}`;
+      let enqueued = 0;
+      for (const row of rows) {
+        const cloned = cloneEventForReplay(row.payload, suffix);
+        if (store.enqueue(cloned, io.now().toISOString(), { force: true })) enqueued += 1;
+      }
+      log.info("replay-since", { since, enqueued, suffix });
+      const delivery = await processOutbox({
+        ...deliveryOptions(store, env, config, io, log),
+        limit: enqueued || 50,
+      });
+      io.stdout(
+        `since=${since} enqueued=${enqueued} delivered=${delivery.delivered} failed=${delivery.failed} dead=${delivery.dead}\n`,
+      );
+      return delivery.failed === 0 && delivery.dead === 0 ? 0 : 1;
+    }
+
+    const eventId = command.eventId ?? "";
+    if (!eventId) {
+      io.stderr("replay requires an event id, or --since <ISO>\n");
+      return 1;
+    }
     const existing = store.getOutbox(eventId);
     if (!existing) {
       io.stderr(`Event ${eventId} is not in the outbox\n`);
       return 1;
     }
+    if (existing.status === "delivered" && !command.replayForce) {
+      io.stderr(`Event ${eventId} was already delivered; pass --force to send again\n`);
+      return 1;
+    }
     const nowIso = io.now().toISOString();
     store.resetForReplay(eventId, nowIso);
-    log.info("replay", { eventId });
+    log.info("replay", { eventId, force: command.replayForce === true });
     const delivery = await processOutbox({
       ...deliveryOptions(store, env, config, io, log),
       onlyEventId: eventId,
@@ -180,8 +235,124 @@ async function replayCommand(
   }
 }
 
+async function registerTargetCommand(
+  dbPath: string,
+  command: Command,
+  env: BridgeEnv,
+  io: Io,
+  log: Logger,
+): Promise<number> {
+  const targetId = command.targetId?.trim();
+  const name = command.targetName?.trim();
+  const url = command.targetUrl?.trim();
+  if (!targetId || !name || !url) {
+    io.stderr("register-target requires --id, --name, and --url\n");
+    return 1;
+  }
+  const secret = await readStdin(io);
+  if (!secret) {
+    io.stderr("register-target reads the webhook secret from stdin (pipe or heredoc)\n");
+    return 1;
+  }
+  const store = Store.open(dbPath);
+  try {
+    const registeredAt = io.now().toISOString();
+    store.targetRegistry().register({ targetId, name, url, secret, registeredAt });
+    log.info("register-target", { targetId, url });
+    if (command.targetTest) {
+      requireWebhook(env);
+      const dest = destinationForTarget({ kind: "bot", name, id: targetId }, env, store.targetRegistry());
+      if (!dest) {
+        io.stderr("No destination to test (register-target URL is used when bot id matches)\n");
+        return 1;
+      }
+      const fetchImpl = io.fetchImpl ?? fetch;
+      const response = await fetchImpl(dest.url, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${dest.secret}`,
+        },
+        body: JSON.stringify({ type: "bridge.test", target: { id: targetId, name } }),
+      });
+      const result =
+        response.status >= 200 && response.status < 300
+          ? ({ ok: true as const, status: response.status } as const)
+          : ({ ok: false as const, status: response.status } as const);
+      io.stdout(`test ok=${result.ok} status=${result.ok ? result.status : result.status}\n`);
+      return result.ok ? 0 : 1;
+    }
+    io.stdout(`registered ${targetId}\n`);
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
+function listTargetsCommand(dbPath: string, io: Io): number {
+  if (!existsSync(dbPath)) {
+    io.stdout("(no targets; state database does not exist yet)\n");
+    return 0;
+  }
+  const store = Store.open(dbPath);
+  try {
+    const rows = store.targetRegistry().list();
+    if (rows.length === 0) {
+      io.stdout("(no registered targets)\n");
+      return 0;
+    }
+    for (const row of rows) {
+      io.stdout(`${row.targetId}\t${row.name}\t${row.url}\t${row.registeredAt}\n`);
+    }
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
+function removeTargetCommand(dbPath: string, targetId: string, io: Io): number {
+  if (!targetId) {
+    io.stderr("remove-target requires --id\n");
+    return 1;
+  }
+  if (!existsSync(dbPath)) {
+    io.stderr(`No state database at ${dbPath}\n`);
+    return 1;
+  }
+  const store = Store.open(dbPath);
+  try {
+    const removed = store.targetRegistry().remove(targetId);
+    if (!removed) {
+      io.stderr(`No target registered with id ${targetId}\n`);
+      return 1;
+    }
+    io.stdout(`removed ${targetId}\n`);
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
+function readStdin(io: Io): Promise<string> {
+  if (!input.isTTY) {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      input.on("data", (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+      input.on("end", () => resolve(Buffer.concat(chunks).toString("utf8").replace(/\n$/, "")));
+      input.on("error", reject);
+    });
+  }
+  const fromEnv = io.env.WEBHOOK_SECRET?.trim();
+  return Promise.resolve(fromEnv ?? "");
+}
+
 function statusCommand(config: AppConfig, dbPath: string, io: Io): number {
   const lines: string[] = [];
+  lines.push(`Routing version ${ROUTING_VERSION}`);
+  lines.push(`Delivery min interval ms ${config.deliveryMinIntervalMs}`);
   lines.push("Polls");
   if (!existsSync(dbPath)) {
     for (const source of config.sources) {
@@ -233,9 +404,9 @@ function deliveryOptions(store: Store, env: BridgeEnv, config: AppConfig, io: Io
   }
   return {
     store,
-    url: env.webhookUrl,
-    secret: env.webhookSecret,
+    env,
     maxAttempts: config.maxDeliveryAttempts,
+    deliveryMinIntervalMs: config.deliveryMinIntervalMs,
     now: io.now,
     random: io.random,
     log,
@@ -269,6 +440,12 @@ function defaultRandom(): number {
 function parseArgs(argv: string[]): Command {
   const positionals: string[] = [];
   let configPath: string | undefined;
+  let replayForce = false;
+  let replaySince: string | undefined;
+  let targetId: string | undefined;
+  let targetName: string | undefined;
+  let targetUrl: string | undefined;
+  let targetTest = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === undefined) continue;
@@ -284,18 +461,75 @@ function parseArgs(argv: string[]): Command {
       configPath = arg.slice("--config=".length);
       continue;
     }
+    if (arg === "--force") {
+      replayForce = true;
+      continue;
+    }
+    if (arg === "--since") {
+      const next = argv[index + 1];
+      if (!next) throw new Error("--since requires an ISO timestamp");
+      replaySince = next;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--since=")) {
+      replaySince = arg.slice("--since=".length);
+      continue;
+    }
+    if (arg === "--id") {
+      const next = argv[index + 1];
+      if (!next) throw new Error("--id requires a value");
+      targetId = next;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--id=")) {
+      targetId = arg.slice("--id=".length);
+      continue;
+    }
+    if (arg === "--name") {
+      const next = argv[index + 1];
+      if (!next) throw new Error("--name requires a value");
+      targetName = next;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--name=")) {
+      targetName = arg.slice("--name=".length);
+      continue;
+    }
+    if (arg === "--url") {
+      const next = argv[index + 1];
+      if (!next) throw new Error("--url requires a value");
+      targetUrl = next;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--url=")) {
+      targetUrl = arg.slice("--url=".length);
+      continue;
+    }
+    if (arg === "--test") {
+      targetTest = true;
+      continue;
+    }
     if (arg.startsWith("-")) throw new Error(`Unknown flag ${arg}`);
     positionals.push(arg);
   }
   const name = positionals[0];
   if (name === undefined) throw new Error("Missing command");
+  const withConfig = configPath ? { configPath } : {};
   if (name === "start" || name === "once" || name === "dry-run" || name === "status") {
-    return { name, ...(configPath ? { configPath } : {}) };
+    return { name, ...withConfig };
   }
+  if (name === "register-target") {
+    return { name, ...withConfig, targetId, targetName, targetUrl, targetTest };
+  }
+  if (name === "list-targets") return { name, ...withConfig };
+  if (name === "remove-target") return { name, ...withConfig, targetId };
   if (name === "replay") {
     const eventId = positionals[1];
-    if (!eventId) throw new Error("replay requires an event id");
-    return { name, eventId, ...(configPath ? { configPath } : {}) };
+    return { name, ...withConfig, ...(eventId ? { eventId } : {}), replayForce, replaySince };
   }
   throw new Error(`Unknown command ${name}`);
 }
@@ -308,9 +542,13 @@ function helpText(): string {
     "  once              Poll once, then try to deliver due outbox rows",
     "  dry-run           Print events that would fire. Deliver nothing and do not advance the snapshot",
     "  status            Last poll per database, outbox counts, and dead letters",
-    "  replay <eventId>  Send one outbox event again",
+    "  replay <eventId>  Send one outbox event again (--force if already delivered)",
+    "  replay --since <ISO>  Re-enqueue delivered events since timestamp (new idempotency suffix)",
+    "  register-target --id <botId> --name <name> --url <url> [--test]  Secret on stdin",
+    "  list-targets       Registered per-target webhook URLs (secrets not shown)",
+    "  remove-target --id <botId>",
     "",
-    "Env: NOTION_API_TOKEN, WEBHOOK_URL, WEBHOOK_SECRET, optional STATE_DIR and CONFIG_PATH.",
+    "Env: NOTION_API_TOKEN, WEBHOOK_URL, WEBHOOK_SECRET, optional STATE_DIR, CONFIG_PATH, DELIVERY_MIN_INTERVAL_MS.",
   ].join("\n");
 }
 

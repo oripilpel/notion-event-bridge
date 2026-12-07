@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ROUTING_VERSION } from "./routing.js";
 import type { Change, PropertyValue } from "./types.js";
 
 /** Lowercase dashed id when `value` is a Notion UUID. Other ids are trimmed. */
@@ -44,6 +45,8 @@ export function eventId(parts: {
   ruleId: string;
   change: Change;
   lastEditedTime: string;
+  routingVersion?: string;
+  idempotencySuffix?: string;
 }): string {
   const material = [
     parts.source,
@@ -51,6 +54,26 @@ export function eventId(parts: {
     parts.ruleId,
     stableStringify(parts.change),
     parts.lastEditedTime,
+    parts.routingVersion ?? ROUTING_VERSION,
+    parts.idempotencySuffix ?? "",
+  ].join("\n");
+  return createHash("sha256").update(material).digest("hex");
+}
+
+/** Stable key for "this record underwent this rule transition" (no replay suffix). */
+export function deliveryDedupKey(parts: {
+  source: string;
+  recordId: string;
+  ruleId: string;
+  change: Change;
+  routingVersion?: string;
+}): string {
+  const material = [
+    parts.source,
+    parts.recordId,
+    parts.ruleId,
+    stableStringify(parts.change),
+    parts.routingVersion ?? ROUTING_VERSION,
   ].join("\n");
   return createHash("sha256").update(material).digest("hex");
 }

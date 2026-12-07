@@ -1,6 +1,8 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { deliveryDedupKey } from "../canonical.js";
+import { ensureTargetsSchema, TargetRegistry } from "../targets/registry.js";
 import type { BridgeEvent, FlatRecord } from "../types.js";
 
 export interface PollState {
@@ -22,6 +24,8 @@ export interface OutboxRow {
   lastError: string | null;
   createdAt: string;
   deliveredAt: string | null;
+  deliveryUrl: string | null;
+  dedupKey: string | null;
 }
 
 interface PollRow {
@@ -43,6 +47,20 @@ interface OutboxSqlRow {
   last_error: string | null;
   created_at: string;
   delivered_at: string | null;
+  delivery_url: string | null;
+  dedup_key: string | null;
+}
+
+const DELIVERY_STATE_LAST_SUCCESS = "last_success_at";
+
+export function dedupKeyForEvent(event: BridgeEvent): string {
+  return deliveryDedupKey({
+    source: event.source,
+    recordId: event.recordId,
+    ruleId: event.ruleId,
+    change: event.change,
+    routingVersion: event.routingVersion,
+  });
 }
 
 export class Store {
@@ -85,7 +103,12 @@ export class Store {
 
       CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox (status, next_attempt_at);
     `);
+    migrateSchema(db);
     return new Store(db);
+  }
+
+  targetRegistry(): TargetRegistry {
+    return new TargetRegistry(this.db);
   }
 
   close(): void {
@@ -199,15 +222,27 @@ export class Store {
       );
   }
 
-  /** Insert the event unless this id was already queued. Returns true when a new row was written. */
-  enqueue(event: BridgeEvent, nowIso: string): boolean {
+  hasDeliveryDedup(dedupKey: string): boolean {
+    const row = this.db.prepare(`SELECT 1 FROM delivery_dedup WHERE dedup_key = ?`).get(dedupKey);
+    return row !== undefined;
+  }
+
+  /**
+   * Insert the event unless this id was already queued, or this transition was already delivered
+   * (unless force or a replay idempotency suffix is set). Returns true when a new row was written.
+   */
+  enqueue(event: BridgeEvent, nowIso: string, options?: { force?: boolean }): boolean {
+    const dedupKey = dedupKeyForEvent(event);
+    const skipDedup =
+      options?.force === true || (event.idempotencySuffix !== undefined && event.idempotencySuffix.length > 0);
+    if (!skipDedup && this.hasDeliveryDedup(dedupKey)) return false;
     const result = this.db
       .prepare(
-        `INSERT INTO outbox (event_id, payload, status, attempts, next_attempt_at, last_error, created_at, delivered_at)
-         VALUES (?, ?, 'pending', 0, ?, NULL, ?, NULL)
+        `INSERT INTO outbox (event_id, payload, status, attempts, next_attempt_at, last_error, created_at, delivered_at, delivery_url, dedup_key)
+         VALUES (?, ?, 'pending', 0, ?, NULL, ?, NULL, NULL, ?)
          ON CONFLICT(event_id) DO NOTHING`,
       )
-      .run(event.id, JSON.stringify(event), nowIso, nowIso);
+      .run(event.id, JSON.stringify(event), nowIso, nowIso, dedupKey);
     return result.changes > 0;
   }
 
@@ -237,14 +272,62 @@ export class Store {
     return row?.next_attempt_at ?? null;
   }
 
-  markDelivered(eventId: string, nowIso: string): void {
+  markDelivered(eventId: string, nowIso: string, meta?: { deliveryUrl?: string; dedupKey?: string }): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE outbox
+           SET status = 'delivered', delivered_at = ?, last_error = NULL,
+               delivery_url = COALESCE(?, delivery_url)
+           WHERE event_id = ? AND status = 'pending'`,
+        )
+        .run(nowIso, meta?.deliveryUrl ?? null, eventId);
+      const dedupKey = meta?.dedupKey;
+      if (dedupKey) {
+        this.db
+          .prepare(
+            `INSERT INTO delivery_dedup (dedup_key, event_id, delivered_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(dedup_key) DO NOTHING`,
+          )
+          .run(dedupKey, eventId, nowIso);
+      }
+    });
+  }
+
+  getLastDeliverySuccessAt(): string | null {
+    const row = this.db
+      .prepare(`SELECT value FROM delivery_state WHERE key = ?`)
+      .get(DELIVERY_STATE_LAST_SUCCESS) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setLastDeliverySuccessAt(iso: string): void {
     this.db
       .prepare(
-        `UPDATE outbox
-         SET status = 'delivered', delivered_at = ?, last_error = NULL
-         WHERE event_id = ? AND status = 'pending'`,
+        `INSERT INTO delivery_state (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
-      .run(nowIso, eventId);
+      .run(DELIVERY_STATE_LAST_SUCCESS, iso);
+  }
+
+  listDeliveredSince(sinceIso: string, untilIso?: string): OutboxRow[] {
+    const rows = untilIso
+      ? (this.db
+          .prepare(
+            `SELECT * FROM outbox
+             WHERE status = 'delivered' AND delivered_at >= ? AND delivered_at < ?
+             ORDER BY delivered_at, event_id`,
+          )
+          .all(sinceIso, untilIso) as unknown as OutboxSqlRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM outbox
+             WHERE status = 'delivered' AND delivered_at >= ?
+             ORDER BY delivered_at, event_id`,
+          )
+          .all(sinceIso) as unknown as OutboxSqlRow[]);
+    return rows.map(toOutbox);
   }
 
   markFailed(eventId: string, error: string, attempts: number, status: "pending" | "dead", nextAttemptAt: string): void {
@@ -376,5 +459,30 @@ function toOutbox(row: OutboxSqlRow): OutboxRow {
     lastError: row.last_error,
     createdAt: row.created_at,
     deliveredAt: row.delivered_at,
+    deliveryUrl: row.delivery_url ?? null,
+    dedupKey: row.dedup_key ?? null,
   };
+}
+
+function migrateSchema(db: DatabaseSync): void {
+  ensureColumn(db, "outbox", "delivery_url", "TEXT");
+  ensureColumn(db, "outbox", "dedup_key", "TEXT");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS delivery_dedup (
+      dedup_key TEXT PRIMARY KEY,
+      event_id TEXT NOT NULL,
+      delivered_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delivery_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+  ensureTargetsSchema(db);
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, type: string): void {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (rows.some((row) => row.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }

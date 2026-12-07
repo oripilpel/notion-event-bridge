@@ -7,6 +7,7 @@ export interface BridgeEnv {
   webhookSecret: string | undefined;
   stateDir: string | undefined;
   configPath: string | undefined;
+  deliveryMinIntervalMs: string | undefined;
 }
 
 /** Load KEY=VALUE lines from `.env` without overriding variables that are already set. */
@@ -40,6 +41,7 @@ export function readBridgeEnv(env: NodeJS.ProcessEnv): BridgeEnv {
     webhookSecret: blankToUndefined(env.WEBHOOK_SECRET),
     stateDir: blankToUndefined(env.STATE_DIR),
     configPath: blankToUndefined(env.CONFIG_PATH),
+    deliveryMinIntervalMs: blankToUndefined(env.DELIVERY_MIN_INTERVAL_MS),
   };
 }
 

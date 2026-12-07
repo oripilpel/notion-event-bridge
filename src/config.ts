@@ -130,6 +130,7 @@ const fileSchema = z
   .object({
     pollIntervalSeconds: z.number().positive().default(60),
     maxDeliveryAttempts: z.number().int().positive().default(8),
+    deliveryMinIntervalMs: z.number().int().nonnegative().default(20_000),
     stateDir: z.string().min(1).default("./state"),
     sources: z.array(sourceSchema).min(1),
     rules: z.array(ruleSchema),
@@ -220,10 +221,23 @@ export function loadConfig(filePath: string): AppConfig {
   return {
     pollIntervalSeconds: parsed.data.pollIntervalSeconds,
     maxDeliveryAttempts: parsed.data.maxDeliveryAttempts,
+    deliveryMinIntervalMs: parsed.data.deliveryMinIntervalMs,
     stateDir: parsed.data.stateDir,
     sources,
     rules,
   };
+}
+
+export function applyEnvOverrides(config: AppConfig, env: NodeJS.ProcessEnv): AppConfig {
+  const interval = env.DELIVERY_MIN_INTERVAL_MS?.trim();
+  if (interval !== undefined && interval.length > 0) {
+    const ms = Number(interval);
+    if (!Number.isFinite(ms) || ms < 0) {
+      throw new Error("DELIVERY_MIN_INTERVAL_MS must be a non-negative number");
+    }
+    return { ...config, deliveryMinIntervalMs: ms };
+  }
+  return config;
 }
 
 function toWhere(value: z.infer<typeof whereSchema>): WhereCondition {

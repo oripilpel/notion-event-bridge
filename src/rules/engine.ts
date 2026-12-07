@@ -1,5 +1,10 @@
 import { eventId, isEmptyValue, valuesEqual } from "../canonical.js";
+import { ROUTING_VERSION } from "../routing.js";
 import type { BridgeEvent, Change, FlatRecord, PropertyValue, Rule, WhereCondition } from "../types.js";
+import {
+  shouldSkipYamlHandoffReadyRule,
+  staffstepHandoffReadyEvents,
+} from "./handoff.js";
 
 /**
  * Match one record against the rules for its source and database.
@@ -12,24 +17,37 @@ import type { BridgeEvent, Change, FlatRecord, PropertyValue, Rule, WhereConditi
  */
 export function matchRules(rules: readonly Rule[], previous: FlatRecord | null, current: FlatRecord): BridgeEvent[] {
   const events: BridgeEvent[] = [];
+  const source = rules[0]?.source ?? "notion";
   for (const rule of rules) {
     if (rule.database !== current.databaseId) continue;
+    if (shouldSkipYamlHandoffReadyRule(rule.id, current.databaseId)) continue;
     if (!matchesWhere(current.properties, rule.where)) continue;
     const change = changeFor(rule, previous, current);
     if (!change) continue;
     events.push(buildEvent(rule, current, change));
   }
+  const handoffSource = rules.find((rule) => rule.database === current.databaseId)?.source ?? source;
+  events.push(...staffstepHandoffReadyEvents(handoffSource, previous, current));
   return events;
 }
 
-export function buildEvent(rule: Rule, record: FlatRecord, change: Change): BridgeEvent {
-  return {
+export function buildEvent(
+  rule: Pick<Rule, "id" | "source" | "target">,
+  record: FlatRecord,
+  change: Change,
+  options?: { idempotencySuffix?: string; routing?: BridgeEvent["routing"] },
+): BridgeEvent {
+  const routingVersion = ROUTING_VERSION;
+  const idempotencySuffix = options?.idempotencySuffix;
+  const event: BridgeEvent = {
     id: eventId({
       source: rule.source,
       recordId: record.id,
       ruleId: rule.id,
       change,
       lastEditedTime: record.lastEditedTime,
+      routingVersion,
+      idempotencySuffix,
     }),
     ruleId: rule.id,
     source: rule.source,
@@ -41,7 +59,11 @@ export function buildEvent(rule: Rule, record: FlatRecord, change: Change): Brid
     record: record.properties,
     target: rule.target,
     occurredAt: record.lastEditedTime,
+    routingVersion,
+    ...(idempotencySuffix ? { idempotencySuffix } : {}),
+    ...(options?.routing ? { routing: options.routing } : {}),
   };
+  return event;
 }
 
 function changeFor(rule: Rule, previous: FlatRecord | null, current: FlatRecord): Change | null {

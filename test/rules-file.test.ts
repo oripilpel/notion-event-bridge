@@ -35,6 +35,10 @@ describe("shipped rules", () => {
     expect(byId.get("job-tasks-owner-reconciler")?.to).toBe("Grok reconciler");
     expect(byId.get("job-tasks-status-waiting-for-ori")?.target).toEqual({ kind: "owner" });
     expect(byId.get("job-leads-stage-ready-for-cv")?.to).toBe("Ready for CV preparation");
+    expect(byId.get("job-leads-ready-for-cv-tailor")?.target).toMatchObject({
+      name: "Job Finder CV Tailor",
+      id: "132ba567-6f96-40aa-a9aa-67b942e82a7e",
+    });
     expect(byId.get("job-leads-fit-changed")?.kind).toBe("changed");
     expect(byId.get("job-leads-stage-sent")?.target).toMatchObject({
       name: "Job Finder Ranker",

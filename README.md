@@ -34,6 +34,7 @@ cp .env.example .env
 | `NOTION_API_TOKEN` | for Notion sources | Internal integration secret |
 | `WEBHOOK_URL` | for `start`, `once`, and `replay` | Where each event is POSTed |
 | `WEBHOOK_SECRET` | same | Sent as `Authorization: Bearer <secret>` |
+| `DELIVERY_MIN_INTERVAL_MS` | no | Minimum ms between successful webhook posts globally (default 20000). Overridden by config `deliveryMinIntervalMs`. |
 | `STATE_DIR` | no | Overrides `stateDir`. Default `./state` |
 | `CONFIG_PATH` | no | Overrides the rules file. Default `./rules.yaml` |
 

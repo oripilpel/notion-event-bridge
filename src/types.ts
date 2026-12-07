@@ -64,9 +64,15 @@ export interface SourceConfig {
 export interface AppConfig {
   pollIntervalSeconds: number;
   maxDeliveryAttempts: number;
+  /** Minimum milliseconds between successful webhook posts (global FIFO). */
+  deliveryMinIntervalMs: number;
   stateDir: string;
   sources: SourceConfig[];
   rules: Rule[];
+}
+
+export interface EventRoutingMeta {
+  unmappedOwner?: string;
 }
 
 export interface BridgeEvent {
@@ -81,4 +87,8 @@ export interface BridgeEvent {
   record: Record<string, PropertyValue>;
   target: Target;
   occurredAt: string;
+  routingVersion: string;
+  /** When set, distinguishes replays from the original delivery for idempotency. */
+  idempotencySuffix?: string;
+  routing?: EventRoutingMeta;
 }
