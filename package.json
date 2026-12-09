@@ -17,7 +17,8 @@
     "dry-run": "node --disable-warning=ExperimentalWarning dist/cli.js dry-run",
     "status": "node --disable-warning=ExperimentalWarning dist/cli.js status",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "NODE_OPTIONS='--disable-warning=ExperimentalWarning' vitest run"
+    "test": "NODE_OPTIONS='--disable-warning=ExperimentalWarning' vitest run",
+    "receive": "node --disable-warning=ExperimentalWarning dist/receiver/cli.js"
   },
   "dependencies": {
     "@notionhq/client": "2.3.0",

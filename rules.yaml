@@ -76,27 +76,18 @@ rules:
     target:
       kind: owner
 
-  - id: job-leads-stage-ready-for-cv
+  # Ori moved a lead to CV preparation: start Claude to write the tailored CV.
+  # Register the receiver URL for this bot id with `register-target` (see README).
+  - id: job-leads-stage-cv-preparation
     source: notion
     database: 42ede16f-b762-811e-8a0a-fb0bf80690e1
     kind: transition
     property: Stage
-    to: Ready for CV preparation
+    to: CV preparation
     target:
       kind: bot
-      name: Job Finder Ranker
-      id: 02d23bad-b1d1-4762-aeec-7dc4fe548648
-
-  - id: job-leads-ready-for-cv-tailor
-    source: notion
-    database: 42ede16f-b762-811e-8a0a-fb0bf80690e1
-    kind: transition
-    property: Stage
-    to: Ready for CV preparation
-    target:
-      kind: bot
-      name: Job Finder CV Tailor
-      id: 132ba567-6f96-40aa-a9aa-67b942e82a7e
+      name: Claude CV Tailor
+      id: aba6eb39-8449-4169-8f69-227471aa4a36
 
   # Fit changed on a row that is already in the snapshot. A brand-new lead does not fire this.
   - id: job-leads-fit-changed
@@ -119,22 +110,6 @@ rules:
       kind: bot
       name: Job Finder Ranker
       id: 02d23bad-b1d1-4762-aeec-7dc4fe548648
-
-  # Job Leads has no "Selected for CV" checkbox yet. This rule fires once that
-  # checkbox becomes true and CV URL is empty.
-  - id: job-leads-selected-for-cv
-    source: notion
-    database: 42ede16f-b762-811e-8a0a-fb0bf80690e1
-    kind: transition
-    property: Selected for CV
-    to: true
-    where:
-      - property: CV URL
-        isEmpty: true
-    target:
-      kind: bot
-      name: Job Finder CV Tailor
-      id: 132ba567-6f96-40aa-a9aa-67b942e82a7e
 
   # Staffstep Status → Ready is routed in code (owner-first, then mission when Owner is empty).
   # These YAML rules remain for documentation; the engine skips handoff-ready-* on that database.

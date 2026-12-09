@@ -34,18 +34,19 @@ describe("shipped rules", () => {
     });
     expect(byId.get("job-tasks-owner-reconciler")?.to).toBe("Grok reconciler");
     expect(byId.get("job-tasks-status-waiting-for-ori")?.target).toEqual({ kind: "owner" });
-    expect(byId.get("job-leads-stage-ready-for-cv")?.to).toBe("Ready for CV preparation");
-    expect(byId.get("job-leads-ready-for-cv-tailor")?.target).toMatchObject({
-      name: "Job Finder CV Tailor",
-      id: "132ba567-6f96-40aa-a9aa-67b942e82a7e",
+    expect(byId.get("job-leads-stage-cv-preparation")?.to).toBe("CV preparation");
+    expect(byId.get("job-leads-stage-cv-preparation")?.target).toMatchObject({
+      name: "Claude CV Tailor",
+      id: "aba6eb39-8449-4169-8f69-227471aa4a36",
     });
+    expect(byId.has("job-leads-stage-ready-for-cv")).toBe(false);
+    expect(byId.has("job-leads-ready-for-cv-tailor")).toBe(false);
     expect(byId.get("job-leads-fit-changed")?.kind).toBe("changed");
     expect(byId.get("job-leads-stage-sent")?.target).toMatchObject({
       name: "Job Finder Ranker",
       id: "02d23bad-b1d1-4762-aeec-7dc4fe548648",
     });
-    expect(byId.get("job-leads-selected-for-cv")?.to).toBe(true);
-    expect(byId.get("job-leads-selected-for-cv")?.where).toEqual([{ property: "CV URL", isEmpty: true }]);
+    expect(byId.has("job-leads-selected-for-cv")).toBe(false);
     expect(byId.get("handoff-ready-product-lessons")?.target).toMatchObject({
       name: "Product & Lessons",
       id: "be6588e8-5877-462b-8788-dd49cd21ffc5",
