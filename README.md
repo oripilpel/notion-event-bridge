@@ -137,3 +137,27 @@ npm test
 ```
 
 Vitest covers rule matching, the baseline, deterministic ids, outbox retry and dead-letter, the Notion normalizer against mocked query responses, the shipped rules file, and `dry-run` against a mock adapter.
+
+## Claude CV Tailor receiver
+
+A Job Leads card moved to **CV preparation** fires `job-leads-stage-cv-preparation`, whose target is the bot `Claude CV Tailor`. `src/receiver/` is a small local server that turns that event into one headless Claude Code run (`claude -p`) per lead. The prompt is `prompts/cv-tailor.md`: write a one-page CV from the verified baseline, save `Ori Pilpel.pdf` under `Desktop\CV\<Company>\<date> <Job> [<id>]\`, set CV URL and move the card to **Tailor CV**. It never sends an application.
+
+The stage names are CV preparation → Tailor CV → Sent. The old "Ready for CV preparation" rules and the "Selected for CV" checkbox rule were removed.
+
+Setup:
+
+1. Install the Claude Code CLI on the machine that runs the bridge, sign in, and make the Notion connector available to it.
+2. Pick a secret of at least 16 characters and start the receiver (loopback only, default port 8787):
+
+   ```bash
+   RECEIVER_SECRET=... npm run receive
+   ```
+
+   Optional: `RECEIVER_PORT`, `CLAUDE_BIN`, `CLAUDE_EXTRA_ARGS` (extra CLI flags such as `--allowedTools ...` so the run is not blocked on permission prompts), `CLAUDE_TIMEOUT_MS`, `CV_PROMPT_PATH`, `STATE_DIR`.
+3. Point the bridge at it with the same secret on stdin:
+
+   ```bash
+   echo "$RECEIVER_SECRET" | node --disable-warning=ExperimentalWarning dist/cli.js register-target --id aba6eb39-8449-4169-8f69-227471aa4a36 --name "Claude CV Tailor" --url http://127.0.0.1:8787/ --test
+   ```
+
+Behaviour: the bearer token is checked, an event id already seen gets `409`, any other rule is acknowledged with `200` and ignored, and runs go one at a time. Run output is appended to `state/claude-runs.log`.
